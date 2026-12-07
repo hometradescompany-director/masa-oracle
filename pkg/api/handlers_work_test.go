@@ -2,11 +2,15 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -25,6 +29,7 @@ func (fake *fakeWorkDistributor) DistributeWork(_ *node.OracleNode, request data
 }
 
 func TestSubmitWorkDispatchesSupportedRequest(t *testing.T) {
+	stubLookup(t, "93.184.216.34")
 	gin.SetMode(gin.TestMode)
 	distributor := &fakeWorkDistributor{
 		response: data_types.WorkResponse{
@@ -154,6 +159,7 @@ func TestSubmitWorkRejectsInvalidAndOversizedRequests(t *testing.T) {
 
 func TestNormalizeWorkDataAppliesBoundedDefaults(t *testing.T) {
 	normalized, err := normalizeWorkData(
+		context.Background(),
 		data_types.TwitterFollowers,
 		json.RawMessage(`{"username":" masa "}`),
 	)
@@ -174,6 +180,7 @@ func TestNormalizeWorkDataAppliesBoundedDefaults(t *testing.T) {
 }
 
 func TestSubmitWorkMapsWorkerAvailabilityErrors(t *testing.T) {
+	stubLookup(t, "93.184.216.34")
 	gin.SetMode(gin.TestMode)
 	distributor := &fakeWorkDistributor{
 		response: data_types.WorkResponse{
@@ -198,5 +205,83 @@ func TestSubmitWorkMapsWorkerAvailabilityErrors(t *testing.T) {
 
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusServiceUnavailable, response.Body.String())
+	}
+}
+
+func stubLookup(t *testing.T, addrs ...string) {
+	t.Helper()
+	original := lookupIPAddrs
+	t.Cleanup(func() { lookupIPAddrs = original })
+	lookupIPAddrs = func(context.Context, string) ([]net.IPAddr, error) {
+		resolved := make([]net.IPAddr, 0, len(addrs))
+		for _, addr := range addrs {
+			resolved = append(resolved, net.IPAddr{IP: net.ParseIP(addr)})
+		}
+		return resolved, nil
+	}
+}
+
+func TestValidatePublicHTTPURLChecksResolvedAddresses(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		addrs   []string
+		wantErr bool
+	}{
+		{"public host", "https://example.com", []string{"93.184.216.34"}, false},
+		{"resolves to loopback", "https://rebind.example", []string{"127.0.0.1"}, true},
+		{"one private among public", "https://mixed.example", []string{"93.184.216.34", "10.0.0.5"}, true},
+		{"cgnat literal", "http://100.64.0.1", nil, true},
+		{"mapped loopback literal", "http://[::ffff:127.0.0.1]", nil, true},
+		{"metadata literal", "http://169.254.169.254/latest", nil, true},
+		{"trailing dot localhost", "http://localhost./", nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubLookup(t, tt.addrs...)
+			err := validatePublicHTTPURL(context.Background(), tt.url)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePublicHTTPURLFailsClosedOnLookupError(t *testing.T) {
+	original := lookupIPAddrs
+	t.Cleanup(func() { lookupIPAddrs = original })
+	lookupIPAddrs = func(context.Context, string) ([]net.IPAddr, error) { return nil, errors.New("nxdomain") }
+	if err := validatePublicHTTPURL(context.Background(), "https://nope.example"); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestRateLimitRejectsAfterLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(RateLimit(newRateLimiter(2, time.Minute)))
+	router.POST("/auth", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	var codes []int
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/auth", nil)
+		req.RemoteAddr = "203.0.113.7:5555"
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		codes = append(codes, rec.Code)
+		if i == 2 && rec.Header().Get("Retry-After") == "" {
+			t.Fatal("missing Retry-After")
+		}
+	}
+	if codes[0] != 200 || codes[1] != 200 || codes[2] != http.StatusTooManyRequests {
+		t.Fatalf("codes = %v", codes)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/auth", nil)
+	req.RemoteAddr = "203.0.113.8:1"
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("other client code = %d", rec.Code)
 	}
 }

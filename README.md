@@ -66,4 +66,4 @@ Ready to dive deeper into the Masa ecosystem? Connect with our vibrant community
 
 ## Integration contracts
 
-- [Atlas adapter contract v0.1](docs/oracle-node/atlas-adapter-v0.1.md)
+- [Atlas adapter contract v0.2](docs/oracle-node/atlas-adapter-v0.2.md)

@@ -60,6 +60,17 @@ func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManage
 		}
 		router.Use(cors.New(corsConfig))
 	}
+	router.Use(SecurityHeaders(), RequestTimeout(2*time.Minute))
+	authLimiter := RateLimit(newRateLimiter(authRateLimit, rateLimitWindow))
+	workLimiter := RateLimit(newRateLimiter(workRateLimit, rateLimitWindow))
+	router.Use(func(c *gin.Context) {
+		switch c.Request.URL.Path {
+		case "/auth":
+			authLimiter(c)
+		case "/api/v1/work":
+			workLimiter(c)
+		}
+	})
 	router.Use(API.Authenticate())
 
 	// Serving html

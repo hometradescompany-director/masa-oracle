@@ -2,14 +2,13 @@ package api
 
 import (
 	"embed"
+	"fmt"
 	"html/template"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v4"
 
 	"github.com/masa-finance/masa-oracle/docs"
 	"github.com/masa-finance/masa-oracle/pkg/pubsub"
@@ -33,99 +32,35 @@ var htmlTemplates embed.FS
 // Routes are added for peers, ads, subscriptions, node data, public keys,
 // topics, the DHT, node status, and serving HTML pages. Middleware is added
 // for CORS and templates.
-func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManager, pubkeySubscriptionHandler *pubsub.PublicKeySubscriptionHandler) *gin.Engine {
+func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManager, pubkeySubscriptionHandler *pubsub.PublicKeySubscriptionHandler) (*gin.Engine, error) {
+	if node == nil || node.Host == nil {
+		return nil, fmt.Errorf("API requires an initialized oracle node")
+	}
+
+	config, err := LoadConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load API config: %w", err)
+	}
+
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.Default()
 
-	API := NewAPI(node, workerManager, pubkeySubscriptionHandler)
+	API := NewAPI(node, workerManager, pubkeySubscriptionHandler, config)
 
-	// Initialize CORS middleware with a configuration that allows all origins and specifies
-	// the HTTP methods and headers that can be used in requests.
-	router.Use(cors.New(cors.Config{
-		AllowAllOrigins:     true,                                      // Allow requests from any origin
-		AllowMethods:        []string{"GET", "POST", "PUT", "OPTIONS"}, // Specify allowed methods
-		AllowHeaders:        []string{"Origin", "Authorization"},       // Specify allowed headers
-		AllowPrivateNetwork: true,
-	}))
-
-	// Define a list of routes that should not require authentication.
-	ignoredRoutes := []string{
-		"/status",
+	if len(config.AllowedOrigins) > 0 {
+		corsConfig := cors.Config{
+			AllowMethods: []string{"GET", "POST", "PUT", "OPTIONS"},
+			AllowHeaders: []string{"Content-Type", "Origin", "Authorization", "X-API-Key"},
+			MaxAge:       12 * time.Hour,
+		}
+		if len(config.AllowedOrigins) == 1 && config.AllowedOrigins[0] == "*" {
+			corsConfig.AllowAllOrigins = true
+		} else {
+			corsConfig.AllowOrigins = config.AllowedOrigins
+		}
+		router.Use(cors.New(corsConfig))
 	}
-
-	// Middleware to enforce API token authentication, excluding ignored routes.
-	router.Use(func(c *gin.Context) {
-
-		if API.Node.Options.IsStaked {
-			c.Next() // Proceed to the next middleware or handler as a staked node.
-			return
-		}
-
-		// Iterate over the ignored routes to determine if the current request should bypass authentication.
-		for _, route := range ignoredRoutes {
-			if c.Request.URL.Path == route {
-				c.Next() // Proceed to the next middleware or handler without authentication.
-				return
-			}
-			if strings.HasPrefix(c.Request.URL.Path, "/auth") {
-				c.Next() // Proceed to the next middleware or handler without authentication.
-				return
-			}
-			if strings.HasPrefix(c.Request.URL.Path, "/health") {
-				c.Next() // Proceed to the next middleware or handler without authentication.
-				return
-			}
-			if strings.HasPrefix(c.Request.URL.Path, "/swagger") {
-				c.Next() // Proceed to the next middleware or handler without authentication.
-				return
-			}
-		}
-
-		// Define the prefix expected in the Authorization header.
-		const BearerSchema = "Bearer "
-		// Retrieve the Authorization header from the request.
-		authHeader := c.GetHeader("Authorization")
-		// If the Authorization header is missing, abort the request with an unauthorized status code and message.
-		if authHeader == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "API token required"})
-			return
-		}
-		// Extract the token from the Authorization header by removing the Bearer schema prefix.
-		token := authHeader[len(BearerSchema):]
-
-		// Validate the token against the expected API key stored in environment variables.
-		// logrus.Info(os.Getenv("API_KEY"))
-		if os.Getenv("API_KEY") == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "JWT Token required"})
-			return
-		}
-
-		// Validate the JWT token
-		claims := jwt.MapClaims{}
-		_, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (interface{}, error) {
-			//@todo decode the token get the apiKey, hash and compare it
-			//if token != ???? {
-			//	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid API token"})
-			//	return
-			//} else {
-			//	c.Next()
-			//	return
-			//}
-			return []byte(API.Node.Host.ID().String()), nil
-		})
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid JWT token"})
-			return
-		}
-		// Check if the token has expired
-		if exp, ok := claims["exp"].(float64); ok {
-			if int64(exp) < time.Now().Unix() {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "JWT token has expired"})
-				return
-			}
-		}
-		c.Next()
-	})
+	router.Use(API.Authenticate())
 
 	// Serving html
 	templ := template.Must(template.ParseFS(htmlTemplates, "templates/*.html"))
@@ -219,6 +154,18 @@ func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManage
 		// @Failure 400 {object} ErrorResponse "Invalid URL or error fetching web data"
 		// @Router /data/web [post]
 		v1.POST("/data/web", API.WebData())
+
+		// @Summary Submit a work request
+		// @Description Submits a supported work request through the versioned integration contract
+		// @Tags Work
+		// @Accept json
+		// @Produce json
+		// @Param body body object true "Work request"
+		// @Success 200 {object} map[string]interface{} "Work result"
+		// @Failure 400 {object} ErrorResponse "Invalid request"
+		// @Failure 413 {object} ErrorResponse "Request too large"
+		// @Router /work [post]
+		v1.POST("/work", API.SubmitWork())
 
 		// @Summary Get DHT Data
 		// @Description Retrieves data from the DHT (Distributed Hash Table)
@@ -364,15 +311,15 @@ func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManage
 	// @Router /chat [get]
 	router.GET("/chat", API.ChatPageHandler())
 
-	// @Summary Get Node API Key
-	// @Description Retrieves the API key for the node
+	// @Summary Issue an API access token
+	// @Description Exchanges the configured X-API-Key credential for a short-lived bearer token
 	// @Tags Authentication
 	// @Accept  json
 	// @Produce  json
-	// @Success 200 {object} map[string]interface{} "Successfully retrieved API key"
-	// @Failure 500 {object} ErrorResponse "Error generating API key"
-	// @Router /auth [get]
-	router.GET("/auth", API.GetNodeApiKey())
+	// @Success 200 {object} map[string]interface{} "Successfully issued access token"
+	// @Failure 401 {object} ErrorResponse "Invalid API key"
+	// @Router /auth [post]
+	router.POST("/auth", API.IssueAccessToken())
 
 	// @Summary Health Check
 	// @Description Checks the health status of the API
@@ -387,7 +334,7 @@ func SetupRoutes(node *node.OracleNode, workerManager *workers.WorkHandlerManage
 		})
 	})
 
-	return router
+	return router, nil
 }
 
 func setupSwaggerHandler(router *gin.Engine) {

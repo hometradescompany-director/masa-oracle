@@ -63,3 +63,7 @@ We invite you to join us in building a decentralized future for AI. Explore our 
 **Join our Community on Discord!**  
 Ready to dive deeper into the Masa ecosystem? Connect with our vibrant community on Discord for the latest updates, discussions, and support. [Join us here](https://discord.gg/masafinance)
 :::
+
+## Integration contracts
+
+- [Atlas adapter contract v0.1](docs/oracle-node/atlas-adapter-v0.1.md)

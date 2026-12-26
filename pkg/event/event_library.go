@@ -16,11 +16,13 @@ import (
 // Parameters:
 // - workType: String indicating the type of work being requested (e.g., "SearchTweetsRecent")
 // - peerId: String containing the peer ID (or client IP in this case)
-func (a *EventTracker) TrackWorkRequest(workType data_types.WorkerType, peerId, payload string) {
+// - requestID: Opaque request identifier used to correlate the work lifecycle.
+func (a *EventTracker) TrackWorkRequest(workType data_types.WorkerType, peerId, requestID string) {
 	event := Event{
 		Name:       WorkRequest,
 		PeerID:     peerId,
-		Payload:    payload,
+		RequestID:  requestID,
+		Payload:    requestID,
 		DataSource: data_types.WorkerTypeToDataSource(workType),
 		WorkType:   workType,
 	}
@@ -29,7 +31,7 @@ func (a *EventTracker) TrackWorkRequest(workType data_types.WorkerType, peerId, 
 		logrus.Errorf("error tracking work request event: %s", err)
 	}
 
-	logrus.Infof("[+] %s input: %s", workType, payload)
+	logrus.Infof("[+] %s request: %s", workType, requestID)
 }
 
 // TrackWorkDistribution records the distribution of work to a worker.

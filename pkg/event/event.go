@@ -27,7 +27,8 @@ const (
 type Event struct {
 	Name         string                `json:"name"`
 	PeerID       string                `json:"peer_id"`
-	Payload      string                `json:"payload"`
+	RequestID    string                `json:"request_id,omitempty"`
+	Payload      string                `json:"payload,omitempty"`
 	DataSource   string                `json:"data_source"`
 	WorkType     data_types.WorkerType `json:"work_type"`
 	RemoteWorker bool                  `json:"remote_worker"`

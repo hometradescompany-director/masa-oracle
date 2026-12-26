@@ -10,18 +10,24 @@ import (
 	node "github.com/masa-finance/masa-oracle/node"
 	"github.com/masa-finance/masa-oracle/pkg/event"
 	"github.com/masa-finance/masa-oracle/pkg/pubsub"
-	"github.com/masa-finance/masa-oracle/pkg/workers"
+	data_types "github.com/masa-finance/masa-oracle/pkg/workers/types"
 )
+
+type WorkDistributor interface {
+	DistributeWork(*node.OracleNode, data_types.WorkRequest) data_types.WorkResponse
+}
 
 type API struct {
 	Node                      *node.OracleNode
+	NodeID                    string
+	Config                    *APIConfig
 	EventTracker              *event.EventTracker
-	WorkManager               *workers.WorkHandlerManager
+	WorkManager               WorkDistributor
 	PubKeySubscriptionHandler *pubsub.PublicKeySubscriptionHandler
 }
 
 // NewAPI creates a new API instance with the given OracleNode.
-func NewAPI(node *node.OracleNode, workManager *workers.WorkHandlerManager, pubkeySubscriptionHandler *pubsub.PublicKeySubscriptionHandler) *API {
+func NewAPI(node *node.OracleNode, workManager WorkDistributor, pubkeySubscriptionHandler *pubsub.PublicKeySubscriptionHandler, config *APIConfig) *API {
 	eventTracker := event.NewEventTracker(nil)
 	if eventTracker == nil {
 		logrus.Error("Failed to create EventTracker")
@@ -29,8 +35,15 @@ func NewAPI(node *node.OracleNode, workManager *workers.WorkHandlerManager, pubk
 		logrus.Debug("EventTracker created successfully")
 	}
 
+	nodeID := ""
+	if node != nil && node.Host != nil {
+		nodeID = node.Host.ID().String()
+	}
+
 	api := &API{
 		Node:                      node,
+		NodeID:                    nodeID,
+		Config:                    config,
 		EventTracker:              eventTracker,
 		WorkManager:               workManager,
 		PubKeySubscriptionHandler: pubkeySubscriptionHandler,

@@ -109,7 +109,10 @@ func main() {
 	go handleSignals(cancel, masaNode, cfg)
 
 	if cfg.APIEnabled {
-		router := api.SetupRoutes(masaNode, workHandlerManager, pubKeySub)
+		router, err := api.SetupRoutes(masaNode, workHandlerManager, pubKeySub)
+		if err != nil {
+			logrus.Fatalf("Failed to configure API server: %v", err)
+		}
 		go func() {
 			if err := router.Run(cfg.APIListenAddress); err != nil {
 				logrus.Fatal(err)

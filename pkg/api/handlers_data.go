@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -16,14 +14,11 @@ import (
 
 	"github.com/masa-finance/masa-oracle/pkg/chain"
 	"github.com/masa-finance/masa-oracle/pkg/config"
-	"github.com/masa-finance/masa-oracle/pkg/workers"
 	data_types "github.com/masa-finance/masa-oracle/pkg/workers/types"
 )
 
 // sendWorkRequest sends a work request to a worker for processing.
-// It marshals the request details into JSON and sends it over a libp2p stream.
-// It is currently re-using the response channel map for this; however, it could be a simple synchronous call
-// in which case the worker handlers would be responseible for preparing the data to be sent back to the client
+// It uses the existing worker manager and returns the worker response synchronously.
 //
 // Parameters:
 // - api: The API instance containing the Node and PubSubManager.
@@ -32,8 +27,13 @@ import (
 // - bodyBytes: The request body in byte slice format.
 //
 // Returns:
-// - error: An error object if the request could not be sent or processed, otherwise nil.
-func (api *API) sendWorkRequest(requestID string, workType data_types.WorkerType, bodyBytes []byte, wg *sync.WaitGroup) error {
+// - WorkResponse: The response produced by the selected worker.
+// - error: An error object if the response could not be processed, otherwise nil.
+func (api *API) sendWorkRequest(requestID string, workType data_types.WorkerType, bodyBytes []byte) (data_types.WorkResponse, error) {
+	if api.WorkManager == nil {
+		return data_types.WorkResponse{}, fmt.Errorf("work manager is not configured")
+	}
+
 	request := data_types.WorkRequest{
 		WorkType:  workType,
 		RequestId: requestID,
@@ -41,60 +41,27 @@ func (api *API) sendWorkRequest(requestID string, workType data_types.WorkerType
 	}
 	response := api.WorkManager.DistributeWork(api.Node, request)
 
-	err := response.UnsealDataIfNeeded()
-	if err != nil {
-		return fmt.Errorf("failed to get response data: %v", err)
+	if err := response.UnsealDataIfNeeded(); err != nil {
+		return data_types.WorkResponse{}, fmt.Errorf("unseal response data: %w", err)
 	}
 
-	responseChannel, exists := workers.GetResponseChannelMap().Get(requestID)
-	if !exists {
-		return fmt.Errorf("response channel not found")
-	}
-	select {
-	case responseChannel <- response:
-		wg.Add(1)
-		// Successfully sent JSON response to the response channel
-	default:
-		// Log an error if the channel is blocking for debugging purposes
-		logrus.Errorf("response channel is blocking for request ID: %s", requestID)
-	}
-	return nil
+	return response, nil
 }
 
-// handleWorkResponse processes the response from a worker and sends it back to the client.
-// It listens on the provided response channel for a response or a timeout signal.
-// If a response is received within the timeout period, it unmarshals the JSON response and sends it back to the client.
-// If no response is received within the timeout period, it sends a timeout error to the client.
-//
-// Parameters:
-// - c: The gin.Context object, which provides the context for the HTTP request.
-// - responseCh: A channel that receives the worker's response as a byte slice.
-func handleWorkResponse(c *gin.Context, responseCh <-chan data_types.WorkResponse, wg *sync.WaitGroup) {
-	cfg, err := LoadConfig()
-	if err != nil {
-		handleError(c, "Failed to load API cfg", err)
-		return
-	}
-
-	select {
-	case response := <-responseCh:
-		handleResponse(c, response, wg)
-	case <-time.After(cfg.WorkerResponseTimeout):
-		handleTimeout(c)
-	case <-c.Done():
-		// Context cancelled, no action needed
-	}
+func (api *API) dispatchWorkRequest(workType data_types.WorkerType, bodyBytes []byte) (string, data_types.WorkResponse, error) {
+	requestID := uuid.NewString()
+	api.sendTrackingEvent(workType, requestID)
+	response, err := api.sendWorkRequest(requestID, workType, bodyBytes)
+	return requestID, response, err
 }
 
-func handleResponse(c *gin.Context, response data_types.WorkResponse, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+func handleResponse(c *gin.Context, response data_types.WorkResponse) {
 	if response.Error != "" {
 		handleErrorResponse(c, response)
 		return
 	}
 
-	if response.Data == "" {
+	if isEmptyWorkData(response.Data) {
 		c.JSON(http.StatusNotFound, gin.H{
 			"error":        "No data returned",
 			"workerPeerId": response.WorkerPeerId,
@@ -105,34 +72,41 @@ func handleResponse(c *gin.Context, response data_types.WorkResponse, wg *sync.W
 	c.JSON(http.StatusOK, response)
 }
 
+func isEmptyWorkData(data interface{}) bool {
+	if data == nil {
+		return true
+	}
+	value, isString := data.(string)
+	return isString && value == ""
+}
+
 func handleErrorResponse(c *gin.Context, response data_types.WorkResponse) {
 	logrus.Errorf("[+] Work error: %s", response.Error)
 
-	errorResponse := func(status int, message string) {
-		c.JSON(status, gin.H{
-			"error":        message,
-			"details":      response.Error,
-			"workerPeerId": response.WorkerPeerId,
-		})
-	}
+	status, message := workErrorStatus(response.Error)
+	c.JSON(status, gin.H{
+		"error":        message,
+		"details":      response.Error,
+		"workerPeerId": response.WorkerPeerId,
+	})
+}
 
+func workErrorStatus(workError string) (int, string) {
 	switch {
-	case strings.Contains(response.Error, "Twitter API rate limit exceeded (429 error)"):
-		errorResponse(http.StatusTooManyRequests, "Twitter API rate limit exceeded")
-	case strings.Contains(response.Error, "no workers could process"):
-		errorResponse(http.StatusServiceUnavailable, "No available workers to process the request")
+	case strings.Contains(workError, "Twitter API rate limit exceeded (429 error)"):
+		return http.StatusTooManyRequests, "Twitter API rate limit exceeded"
+	case strings.Contains(workError, "no workers could process"),
+		strings.Contains(workError, "no eligible workers found"),
+		strings.Contains(workError, "All workers failed"):
+		return http.StatusServiceUnavailable, "No available workers to process the request"
 	default:
-		errorResponse(http.StatusInternalServerError, "An error occurred while processing the request")
+		return http.StatusInternalServerError, "An error occurred while processing the request"
 	}
 }
 
 func handleError(c *gin.Context, message string, err error) {
 	logrus.Errorf("%s: %v", message, err)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": "Internal server error"})
-}
-
-func handleTimeout(c *gin.Context) {
-	c.JSON(http.StatusGatewayTimeout, gin.H{"error": "Request timed out in API layer"})
 }
 
 // SearchTweetsProfile returns a gin.HandlerFunc that processes a request to search for tweets from a specific user profile.
@@ -155,20 +129,15 @@ func (api *API) SearchTweetsProfile() gin.HandlerFunc {
 		bodyBytes, err := json.Marshal(reqBody)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
 
-		api.sendTrackingEvent(data_types.TwitterProfile, bodyBytes)
-		requestID := uuid.New().String()
-		responseCh := workers.GetResponseChannelMap().CreateChannel(requestID)
-		wg := &sync.WaitGroup{}
-		defer workers.GetResponseChannelMap().Delete(requestID)
-		go handleWorkResponse(c, responseCh, wg)
-
-		err = api.sendWorkRequest(requestID, data_types.TwitterProfile, bodyBytes, wg)
+		_, response, err := api.dispatchWorkRequest(data_types.TwitterProfile, bodyBytes)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			handleError(c, "Failed to dispatch Twitter profile work", err)
+			return
 		}
-		wg.Wait()
+		handleResponse(c, response)
 	}
 }
 
@@ -197,20 +166,15 @@ func (api *API) SearchTweetsRecent() gin.HandlerFunc {
 		bodyBytes, err := json.Marshal(reqBody)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
 
-		api.sendTrackingEvent(data_types.Twitter, bodyBytes)
-		requestID := uuid.New().String()
-		responseCh := workers.GetResponseChannelMap().CreateChannel(requestID)
-		wg := &sync.WaitGroup{}
-		defer workers.GetResponseChannelMap().Delete(requestID)
-		go handleWorkResponse(c, responseCh, wg)
-
-		err = api.sendWorkRequest(requestID, data_types.Twitter, bodyBytes, wg)
+		_, response, err := api.dispatchWorkRequest(data_types.Twitter, bodyBytes)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			handleError(c, "Failed to dispatch Twitter search work", err)
+			return
 		}
-		wg.Wait()
+		handleResponse(c, response)
 	}
 }
 
@@ -240,20 +204,15 @@ func (api *API) SearchTwitterFollowers() gin.HandlerFunc {
 		bodyBytes, err := json.Marshal(reqBody)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
 
-		api.sendTrackingEvent(data_types.TwitterFollowers, bodyBytes)
-		requestID := uuid.New().String()
-		responseCh := workers.GetResponseChannelMap().CreateChannel(requestID)
-		wg := &sync.WaitGroup{}
-		defer workers.GetResponseChannelMap().Delete(requestID)
-		go handleWorkResponse(c, responseCh, wg)
-
-		err = api.sendWorkRequest(requestID, data_types.TwitterFollowers, bodyBytes, wg)
+		_, response, err := api.dispatchWorkRequest(data_types.TwitterFollowers, bodyBytes)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			handleError(c, "Failed to dispatch Twitter followers work", err)
+			return
 		}
-		wg.Wait()
+		handleResponse(c, response)
 	}
 }
 
@@ -290,20 +249,15 @@ func (api *API) WebData() gin.HandlerFunc {
 		bodyBytes, err := json.Marshal(reqBody)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
 
-		api.sendTrackingEvent(data_types.Web, bodyBytes)
-		requestID := uuid.New().String()
-		responseCh := workers.GetResponseChannelMap().CreateChannel(requestID)
-		wg := &sync.WaitGroup{}
-		defer workers.GetResponseChannelMap().Delete(requestID)
-		go handleWorkResponse(c, responseCh, wg)
-
-		err = api.sendWorkRequest(requestID, data_types.Web, bodyBytes, wg)
+		_, response, err := api.dispatchWorkRequest(data_types.Web, bodyBytes)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			handleError(c, "Failed to dispatch web work", err)
+			return
 		}
-		wg.Wait()
+		handleResponse(c, response)
 	}
 }
 
@@ -455,11 +409,10 @@ func (api *API) Test() gin.HandlerFunc {
 	}
 }
 
-func (api *API) sendTrackingEvent(workType data_types.WorkerType, jsonBytes []byte) {
+func (api *API) sendTrackingEvent(workType data_types.WorkerType, requestID string) {
 	// Track work request event
-	if api.EventTracker != nil && api.Node != nil {
-		peerID := api.Node.Host.ID().String()
-		api.EventTracker.TrackWorkRequest(workType, peerID, string(jsonBytes))
+	if api.EventTracker != nil && api.NodeID != "" {
+		api.EventTracker.TrackWorkRequest(workType, api.NodeID, requestID)
 	} else {
 		logrus.Warn("EventTracker or Node is nil in API")
 	}
